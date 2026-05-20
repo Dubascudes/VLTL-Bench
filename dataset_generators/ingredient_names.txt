@@ -1,0 +1,10 @@
+onion: yellow onion, white onion, red onion, chopped onion, diced onion
+garlic: garlic clove, minced garlic, crushed garlic, garlic piece
+tomato: roma tomato, cherry tomato, sliced tomato, diced tomato
+chicken: chicken breast, chicken thigh, raw chicken, cooked chicken, poultry
+beef: ground beef, steak, beef cut, minced beef, meat
+potato: russet potato, red potato, diced potato, sliced potato
+carrot: peeled carrot, sliced carrot, chopped carrot, baby carrot
+rice: white rice, brown rice, cooked rice, uncooked rice, grain
+pasta: noodles, spaghetti, penne, cooked pasta, dry pasta
+egg: whole egg, raw egg, cooked egg, boiled egg

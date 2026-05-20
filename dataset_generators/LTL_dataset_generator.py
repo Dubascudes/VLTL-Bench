@@ -1,19 +1,24 @@
 import argparse
 import json
+import logging
 import random
 import re
 import string
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
+import buddy
 import nltk
+import spot
 import yaml
 from nltk import pos_tag, word_tokenize
 from nltk.stem import WordNetLemmatizer
 from nltk.tokenize.treebank import TreebankWordDetokenizer
 
+log = logging.getLogger(__name__)
+
 # ––– project‑local helpers ––––––––––––––––––––––––––––––––––––––––––––––––
-from __init__ import parse_object_names, build_actions_dict
+from __init__ import parse_object_names, load_actions_dict, load_param_type
 
 
 # ---------------------------------------------------------------------------#
@@ -59,33 +64,259 @@ def _same_word(sent_tok: str, targ_tok: str) -> bool:
     t = targ_tok.lower()
     return s == t or _LEM.lemmatize(s, 'v') == t
 
-# 
+
+# ---------------------------------------------------------------------------#
+# Spot-based trace generation                                                #
+# ---------------------------------------------------------------------------#
+
+# Map from the template token vocabulary to Spot's LTL syntax.
+_TOK_TO_SPOT = {
+    "globally":        "G",
+    "finally":         "F",
+    "next":            "X",
+    "until":           "U",
+    "implies":         "->",
+    "double_implies":  "<->",
+    "and":             "&",
+    "or":              "|",
+    "not":             "!",
+    "(":               "(",
+    ")":               ")",
+}
+
+
+def _tokens_to_spot_formula(ltl_tokens: List[str]) -> Tuple[str, List[str]]:
+    """Convert an LTL token list to a Spot-parseable formula string.
+
+    Proposition atoms (anything not an operator / parenthesis) are replaced
+    with positional placeholders ``p0, p1, …`` that Spot can handle.
+
+    Returns
+    -------
+    spot_str : str
+        The Spot formula string, e.g. ``"G(p0 & p1)"``.
+    atoms : list[str]
+        Ordered list of the original atom strings, so ``atoms[i]``
+        corresponds to ``pi`` in *spot_str*.
+    """
+    atoms: List[str] = []
+    atom_map: Dict[str, str] = {}      # original atom -> "pN"
+    parts: List[str] = []
+
+    for tok in ltl_tokens:
+        if tok in _TOK_TO_SPOT:
+            parts.append(_TOK_TO_SPOT[tok])
+        else:
+            # It's a proposition atom (e.g. "preheat(oven,low)" or "prop_1")
+            if tok not in atom_map:
+                placeholder = f"p{len(atoms)}"
+                atom_map[tok] = placeholder
+                atoms.append(tok)
+            parts.append(atom_map[tok])
+
+    return " ".join(parts), atoms
+
+
+def _spot_extract_run(spot_formula: str, num_aps: int):
+    """Translate formula → Büchi automaton → accepting run.
+
+    Returns ``(prefix, cycle)`` where each is a list of AP-index lists
+    using the **canonical** ordering ``p0, p1, …, p(num_aps-1)``.
+    Returns ``(None, None)`` when unsatisfiable.
+    """
+    f = spot.formula(spot_formula)
+    aut = spot.translate(f, "BA", "SBAcc")
+    run = aut.accepting_run()
+    if run is None:
+        return None, None
+
+    # The automaton may reorder APs (e.g. ['p2','p0','p1']).
+    # Build a mapping from automaton-internal index → canonical index.
+    aut_ap_names = [str(ap) for ap in aut.ap()]
+    bd = aut.get_dict()
+    ap_vars = [bd.varnum(ap) for ap in aut.ap()]
+    aut_idx_to_canon = {i: int(name[1:]) for i, name in enumerate(aut_ap_names)}
+
+    def _bdd_to_canon_indices(bdd_label):
+        """Walk BDD and return canonical (p0-based) indices of true APs."""
+        indices = []
+        node = bdd_label
+        for i in range(len(aut_ap_names)):
+            var = ap_vars[i]
+            pos = buddy.bdd_restrict(node, buddy.bdd_ithvar(var))
+            if pos != buddy.bddfalse:
+                indices.append(aut_idx_to_canon[i])
+                node = pos
+            else:
+                node = buddy.bdd_restrict(node, buddy.bdd_nithvar(var))
+        return sorted(indices)
+
+    prefix = [_bdd_to_canon_indices(step.label) for step in run.prefix]
+    cycle = [_bdd_to_canon_indices(step.label) for step in run.cycle]
+    return prefix, cycle
+
+
+def _spot_verify_lasso(
+    spot_formula: str,
+    prefix: List[List[int]],
+    cycle: List[List[int]],
+    num_aps: int,
+) -> bool:
+    """Check whether the lasso word (prefix, cycle^ω) satisfies *spot_formula*."""
+    ap_names = [f"p{i}" for i in range(num_aps)]
+
+    def _step_str(indices):
+        present = set(indices)
+        return "&".join(
+            ap_names[i] if i in present else f"!{ap_names[i]}"
+            for i in range(num_aps)
+        )
+
+    prefix_parts = [_step_str(s) for s in prefix]
+    cycle_parts = [_step_str(s) for s in cycle]
+
+    if prefix_parts:
+        word_str = "; ".join(prefix_parts) + "; cycle{" + "; ".join(cycle_parts) + "}"
+    else:
+        word_str = "cycle{" + "; ".join(cycle_parts) + "}"
+
+    f = spot.formula(spot_formula)
+    aut = spot.translate(f, "BA", "SBAcc")
+    w = spot.parse_word(word_str)
+    return aut.intersects(w.as_automaton())
+
+
+def _spot_make_traces(
+    ltl_tokens: List[str],
+    trace_len: int = 3,
+) -> Tuple[Optional[List[List[str]]], Optional[List[List[str]]]]:
+    """Generate good (satisfying) and bad (violating) traces via Spot.
+
+    Parameters
+    ----------
+    ltl_tokens : list[str]
+        The grounded LTL token list as produced by a skeleton function,
+        e.g. ``["globally", "(", "preheat(oven,low)", "and", "chop(chicken)", ")"]``.
+    trace_len : int
+        Desired number of timesteps in each trace.
+
+    Returns
+    -------
+    good_trace, bad_trace : list[list[str]] or None
+        Each trace is a list of timesteps; each timestep is a list of the
+        original atom strings that are **true**.  ``None`` when Spot cannot
+        produce a verified trace.
+    """
+    spot_str, atoms = _tokens_to_spot_formula(ltl_tokens)
+    num_aps = len(atoms)
+
+    def _indices_to_atoms(trace_indices):
+        return [[atoms[i] for i in step] for step in trace_indices]
+
+    def _flatten_run(prefix, cycle, tl):
+        """Flatten prefix + cycle into *tl* steps."""
+        trace = list(prefix)
+        if cycle:
+            while len(trace) < tl:
+                for cs in cycle:
+                    trace.append(list(cs))
+                    if len(trace) >= tl:
+                        break
+        return trace[:tl]
+
+    def _build_verified(formula: str, should_satisfy: bool):
+        """Extract run, verify with true cycle structure, flatten to output."""
+        prefix, cycle = _spot_extract_run(formula, num_aps)
+        if prefix is None:
+            return None
+        if not cycle:
+            return None
+
+        # Verify using the real lasso (prefix ; cycle^ω)
+        satisfies_original = _spot_verify_lasso(spot_str, prefix, cycle, num_aps)
+        if satisfies_original != should_satisfy:
+            return None
+
+        # Flatten for output, ensuring at least one full cycle is included
+        min_len = max(trace_len, len(prefix) + len(cycle))
+        return _flatten_run(prefix, cycle, min_len)
+
+    good_idx = _build_verified(spot_str, should_satisfy=True)
+    bad_idx = _build_verified(f"!({spot_str})", should_satisfy=False)
+
+    good = _indices_to_atoms(good_idx) if good_idx is not None else None
+    bad = _indices_to_atoms(bad_idx) if bad_idx is not None else None
+    return good, bad
+
+
+def _spot_verify_trace(
+    ltl_tokens: List[str],
+    trace: List[List[str]],
+    check_cycle_lasso: bool = True,
+) -> bool:
+    """Check whether *trace* satisfies the formula given by *ltl_tokens*.
+
+    Tries two lasso interpretations:
+    1. Last state repeated forever  (works for most formulas).
+    2. Entire trace as the cycle    (needed for multi-step-cycle formulas
+       like EVERY_FIFTH_STEP where the repeating pattern spans
+       the full trace).  Only tried when *check_cycle_lasso* is True.
+
+    Returns True if *either* interpretation satisfies the formula.
+    """
+    spot_str, atoms = _tokens_to_spot_formula(ltl_tokens)
+    trace_idx = [[atoms.index(a) for a in step] for step in trace]
+    n = len(atoms)
+
+    # Interpretation 1: prefix + last-state cycle
+    prefix = trace_idx[:-1] if len(trace_idx) > 1 else []
+    if _spot_verify_lasso(spot_str, prefix, [trace_idx[-1]], n):
+        return True
+
+    # Interpretation 2: entire trace as the repeating cycle
+    if check_cycle_lasso:
+        return _spot_verify_lasso(spot_str, [], trace_idx, n)
+    return False
+
+
+# --------------------------------------------------
+#
 # -------------------------#
 # 1)  Scenario loader                                                        #
 # ---------------------------------------------------------------------------#
 def load_scenario(
-    scenario_name: str, yaml_path: str = "dataset_generators/scenarios.yaml"
+    scenario_name: str, yaml_path: str = "scenarios.yaml"
 ) -> Tuple[Dict, Dict, Dict, List[str], Dict]:
     """
     Return
         cfg            – full YAML dict
-        object_dict    – {canon -> [synonyms]}
+        param_pools    – {kind -> {canon -> [synonyms]}}  for all param types
         actions_dict   – {verb  -> [NL synonyms]}
         locations      – list[str]
         actions_cfg    – cfg["actions"] (incl. 'params' lists)
     """
+    yaml_dir = Path(yaml_path).parent
     cfg_all = yaml.safe_load(Path(yaml_path).read_text())
     if scenario_name not in cfg_all:
         raise ValueError(f"Scenario '{scenario_name}' not found in {yaml_path}.")
 
     cfg = cfg_all[scenario_name]
+    locations = cfg.get("locations", [])
 
-    object_dict = parse_object_names("dataset_generators/object_names.txt")
-    actions_dict = {
-        k: v for k, v in build_actions_dict().items() if k in cfg["actions"]
-    }
+    # Load action synonyms from file
+    syn_file = yaml_dir / cfg["action_synonyms"]
+    actions_dict = load_actions_dict(str(syn_file), set(cfg["actions"].keys()))
 
-    return cfg, object_dict, actions_dict, cfg.get("locations", []), cfg["actions"]
+    # Load param type pools from config
+    param_pools = {}
+    for kind, spec in cfg.get("param_types", {}).items():
+        param_pools[kind] = load_param_type(spec, yaml_dir)
+
+    # Built-in pools
+    param_pools["item"] = parse_object_names(str(yaml_dir / "object_names.txt"))
+    param_pools["ego"] = {"ego": ["yourself"]}
+
+    return cfg, param_pools, actions_dict, locations, cfg["actions"]
 
 
 # ---------------------------------------------------------------------------#
@@ -102,7 +333,7 @@ def _to_gerund(word: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 3)  LTL skeletons & NL templates (unchanged)
+# 3)  LTL skeletons & NL templates 
 # ---------------------------------------------------------------------------
 
 LTL_TEMPLATES_STATE = [
@@ -140,16 +371,17 @@ EGO_REFS = ["The robot", "You", "Our agent", "The system", "This controller"]
 
 
 
+
 def _trace_for_NOT(p, good=True):
-    # ~p   ⇒ good: p false   | bad: p true
+    # ~p   ->good: p false   | bad: p true
     return [[]] if good else [[p]]
 
 def _trace_for_F_NOT(p, good=True):
-    # F (¬p)
+    # F (!p)
     return [[p], [], []] if good else [[p]] * 3
 
 def _trace_for_G_NOT(p, good=True):
-    # G (¬p)
+    # G (!p)
     return [[]] * 3 if good else [[p]] + [[]] * 2
 
 def _trace_for_X(p, good=True):
@@ -157,7 +389,7 @@ def _trace_for_X(p, good=True):
     return [[], [p]] if good else [[p]]
 
 def _trace_for_NOT_A_UNTIL_B(a, b, good=True):
-    # ¬a  U  b
+    # !a  U  b
     if good:
         return [[],     # t0  a false
                 [],     # t1  a false
@@ -165,24 +397,24 @@ def _trace_for_NOT_A_UNTIL_B(a, b, good=True):
     else:
         return [[a]] * 3                     # never sees b
 
-# -- two‑prop helpers --------------------------------------------------------
+
 def _trace_for_F_AND(p, q, good=True):
-    # F (p ∧ q)
+    # F (p & q)
     if good:
         return [[], [p], [p, q]]             # first time t2
     else:
         return [[], [p], []]                 # never both
 
 def _trace_for_G_AND(p, q, good=True):
-    # G (p ∧ q)
+    # G (p & q)
     return [[p, q]] * 3 if good else [[p], [p], [q]]
 
 def _trace_for_F_OR(p, q, good=True):
-    # F (p ∨ q)
+    # F (p | q)
     return [[], [p]] if good else [[]] * 3
 
 def _trace_for_G_OR(p, q, good=True):
-    # G (p ∨ q)
+    # G (p | q)
     if good:
         return [[p], [q], [p]]               # always at least one
     else:
@@ -208,24 +440,24 @@ _TRACE_BUILDERS = {
     "G_OR":           lambda L, g: _trace_for_G_OR  (L[0], L[1], g),
     "AND":            lambda L, g: _trace_for_AND   (L[0], L[1], g),
     "OR":             lambda L, g: _trace_for_OR    (L[0], L[1], g),
+
 }
 
-# Added for nl2spec templates
 _TRACE_BUILDERS.update({
 
-    # 1 G(a ⇒ ◇b)
+    # 1 G(a ->Fb)
     "G_IMPL_F": lambda L, g:
         ([[L[0]], [], [L[1]]]            # a at t0, b by t2
          if g else
          [[L[0]], [], []]),              # a occurs, b never
 
-    # 2 G ¬(a ∧ b)
+    # 2 G !(a & b)
     "G_NOT_AND": lambda L, g:
         ([[L[0]], [L[1]], []]            # never together
          if g else
          [[L[0], L[1]]] ),               # both at t0
 
-    # 3 G(a ⇒ XXX b)
+    # 3 G(a ->XXX b)
     "G_IMPL_XXX": lambda L, g:
         ([[L[0]], [], [], [L[1]]]        # b exactly 3 steps later
          if g else
@@ -237,67 +469,67 @@ _TRACE_BUILDERS.update({
          if g else
          [[L[0]]] * 3),                  # no b ever
 
-    # 5 (F b) ⇒ (¬b U (a ∧ ¬b))
+    # 5 (F b) ->(!b U (a & !b))
     "F_B_IMPL_A_BEFORE": lambda L, g:
         ([[L[0]], [L[1]]]                # a before first b
          if g else
          [[L[1]]]),                      # b first, no prior a
 
-    # 6 G(a ⇒ b)
+    # 6 G(a ->b)
     "G_IMPL": lambda L, g:
         ([[L[0], L[1]], [L[1]]]          # whenever a, b too
          if g else
          [[L[0]], []]),
 
-    # 7 G(a ∧ b)
+    # 7 G(a & b)
     "G_AND_PAIR": lambda L, g:
         ([[L[0], L[1]]]                  # both always
          if g else
          [[L[0]], []]),
 
-    # 8 G a  ∧  G(b ⇒ ¬c)
+    # 8 G a  &  G(b ->!c)
     "G_A_AND_G_B_IMPL_NOT_C": lambda L, g:
         ([[L[0]], [L[0], L[1]], [L[0]]]          # b occurs w/o c
          if g else
          [[L[0], L[2]]]),                        # b plus c violates
 
-    # 9 (G(a ⇒ ◇b)) ⇒ G F c
+    # 9 (G(a ->Fb)) ->G F c
     "G_IMPL_F_IMPL_GF": lambda L, g:
         ([[L[0]], [L[1], L[2]]]         # premise true, c fulfils GF
          if g else
          [[L[0]], [L[1]]]),             # premise true, no c ever
 
-    # 10 GF a ⇒ GF b
+    # 10 GF a ->GF b
     "GF_IMPL_GF": lambda L, g:
         ([[]]                           # no a (premise false)
          if g else
          [[L[0]]]),                    # a infinitely often, b never
 
-    # 11 GF a ∨ GF b
+    # 11 GF a | GF b
     "GF_OR_GF": lambda L, g:
         ([[L[0]]]                       # a infinitely often
          if g else
          [[]]),                         # neither ever occurs
 
-    # 12 F G ¬a
+    # 12 F G !a
     "FG_NOT": lambda L, g:
         ([[L[0]], [], []]               # a stops after t0
          if g else
          [[L[0]], [], [L[0]]]),         # a re‑appears
 
-    # 13 G(¬(a∧b) ⇒ ◇c)
+    # 13 G(!(a&b) ->Fc)
     "G_NOT_AND_IMPL_F": lambda L, g:
         ([[L[0], L[1]]]                 # antecedent false
          if g else
          [[]] ),                        # antecedent true, no c ever
 
-    # 14 ¬(a∧b)  &  G(a ∨ b)
+    # 14 !(a&b)  &  G(a | b)
     "EXCLUSIVE_ALWAYS_ONE": lambda L, g:
         ([[L[0]], [L[1]], [L[0]]]       # one true, never both/none
          if g else
          [[], []]),                     # both false at t0
 
-    # 15 G((a↔b) ⇒ (b↔c))
+    # 15 G((a<->b) ->(b<->c))
     "G_EQ_IMPL_EQ": lambda L, g:
         ([[L[0], L[1], L[2]]]           # all equal
          if g else
@@ -305,7 +537,7 @@ _TRACE_BUILDERS.update({
 
     # 16 handled earlier (NOT_A_UNTIL_B)
 
-    # 17 G(a ⇒ X G ¬b)
+    # 17 G(a ->X G !b)
     "G_A_IMPL_XG_NOT_B": lambda L, g:
         ([[L[0]], [], []]               # a then b never again
          if g else
@@ -321,25 +553,25 @@ _TRACE_BUILDERS.update({
     "G_NOT_AND_ALT": lambda L, g:
         _TRACE_BUILDERS["G_NOT_AND"](L, g),
 
-    # 20 G(a ∧ X b ⇒ X X c)
+    # 20 G(a & X b ->X X c)
     "TWO_STEP_TRIGGER": lambda L, g:
         ([[L[0]], [L[1]], [L[2]]]       # a, then b, then c
          if g else
          [[L[0]], [L[1]], []]),
 
-    # 21 G(a ⇒ X ◇b)
+    # 21 G(a ->X Fb)
     "NEXT_EVENTUAL": lambda L, g:
         ([[L[0]], [], [L[1]]]           # b eventually after next
          if g else
          [[L[0]], [], []]),
 
-    # 22 EVERY FIFTH STEP a   (a … ¬a×4 … a …)
+    # 22 EVERY FIFTH STEP a   (a … !a×4 … a …)
     "EVERY_FIFTH_STEP": lambda L, g:
         ([[L[0]], [], [], [], [], [L[0]]]  # good 0‑5 prefix
          if g else
          [[L[0]], [], [], [L[0]]]),        # repeats too early
 
-    # 23 GF a ∨ X b
+    # 23 GF a | X b
     "GF_A_OR_NEXT_B": lambda L, g:
         ([[L[0]]]                         # GF a
          if g else
@@ -351,31 +583,31 @@ _TRACE_BUILDERS.update({
          if g else
          [[L[0]], []]),
 
-    # 25 G(a ⇒ (b ∨ X b))
+    # 25 G(a ->(b | X b))
     "A_IMPL_B_WITHIN_1": lambda L, g:
         ([[L[0], L[1]]]                   # b same tick
          if g else
          [[L[0]], []]),                  # no b within 1
 
-    # 26 G(a ∨ b ∨ c)
+    # 26 G(a | b | c)
     "G_ONE_OF_ABC": lambda L, g:
         ([[L[0]], [L[1]], [L[2]]]         # at least one each tick
          if g else
          [[]]),
 
-    # 27 G(a ⇒ ◇b)
+    # 27 G(a ->Fb)
     "A_IMPL_EVENTUAL_B": lambda L, g:
         ([[L[0]], [], [L[1]]]             # b eventually
          if g else
          [[L[0]], [], []]),
 
-    # 28 “almost always” a (≤1 tick gap)
+    # 28 "almost always" a (≤1 tick gap)
     "ALMOST_ALWAYS_A": lambda L, g:
         ([[L[0]], [], [L[0]]]             # single‑tick gap
          if g else
          [[L[0]], [], [], []]),           # two‑tick gap
 
-    # 29 ¬a ≤ 2 ticks
+    # 29 !a ≤ 2 ticks
     "NOT_A_AT_MOST_TWO": lambda L, g:
         ([[L[0]], [], [], [L[0]]]         # gap length 2
          if g else
@@ -387,48 +619,61 @@ _TRACE_BUILDERS.update({
          if g else
          [[L[0]], [], [L[0]]]),           # repeats too early
 
-    # 31 G(a ⇒ X b)
+    # 31 G(a ->X b)
     "NEXT_FOLLOW": lambda L, g:
         ([[L[0]], [L[1]]]                 # b directly after a
          if g else
          [[L[0]], []]),
 
-    # 32 ◇(a ∧ b)
+    # 32 F(a & b)
     "EVENTUALLY_BOTH": lambda L, g:
         ([[L[0], L[1]]]                   # both together
          if g else
          [[], [], []]),
 
-    # 33 ◇a ∧ ◇b
+    # 33 Fa & Fb
     "BOTH_EVENTUAL": lambda L, g:
         ([[L[0]], [L[1]]]                 # each eventually
          if g else
          [[], [], []]),
 
-    # 34 G(a ↔ X b)
+    # 34 G(a <-> X b)
     "STEPWISE_EQUALITY": lambda L, g:
         ([[L[0]], [L[1]]]                 # matches next‑step
          if g else
          [[L[0]], []]),
 
-    # 35 b ⇒ X((c U a) ∨ G c)
+    # 35 b ->X((c U a) | G c)
     "RESPONSE_UNTIL_OR_ALWAYS": lambda L, g:
         ([[L[1]], [L[2]], [L[2]], [L[0]]]   # b, then c until a
          if g else
          [[L[1]], []]),                     # b, but no c next
 
-    # 36 (a U b) ∨ G a
+    # 36 (a U b) | G a
     "UNTIL_OR_ALWAYS": lambda L, g:
         ([[L[0]], [L[0]], [L[1]]]          # until branch
          if g else
          [[], []]),                        # neither holds
 })
 
-def _make_traces(key: str, labels: List[str]):
+def _make_traces(key: str, labels: List[str], ltl_tokens: List[str] = None):
     """
     Return (good_trace, bad_trace) for the given template key.
-    Fallback strategy: put every prop true at t0 (good) vs. all false (bad).
+
+    Primary strategy: use Spot to generate correct-by-construction traces
+    from the grounded LTL token list.  Falls back to the hand-crafted
+    ``_TRACE_BUILDERS`` dictionary when *ltl_tokens* is not supplied or
+    Spot fails to find a run.
     """
+    # --- Spot path (preferred) -------------------------------------------
+    if ltl_tokens is not None:
+        good, bad = _spot_make_traces(ltl_tokens, trace_len=3)
+        if good is not None and bad is not None:
+            return good, bad
+        log.warning("Spot failed for key=%s formula=%s; falling back to "
+                    "hand-crafted builder", key, " ".join(ltl_tokens))
+
+    # --- Hand-crafted fallback -------------------------------------------
     if key in _TRACE_BUILDERS:
         good = _TRACE_BUILDERS[key](labels, True)
         bad  = _TRACE_BUILDERS[key](labels, False)
@@ -438,6 +683,9 @@ def _make_traces(key: str, labels: List[str]):
     return good, bad
 
 
+# ---------------------------------------------------------------------------
+#    EXTRA SKELETONS & NL REALIZATIONS  (36 items)                       
+# ---------------------------------------------------------------------------
 
 ADDITIONAL_LTL_TEMPLATES_STATE = [
 
@@ -449,7 +697,7 @@ ADDITIONAL_LTL_TEMPLATES_STATE = [
     ("G_NOT_AND", 2,
         lambda P: "globally ( not ( {} and {} ) )".format(*P).split()),
 
-    # 3  a ⇒ b three steps later                 globally (a implies next next next b)
+    # 3  a ->b three steps later                 globally (a implies next next next b)
     ("G_IMPL_XXX", 2,
         lambda P: "globally ( {} implies next ( next ( next {} ) ) )".format(*P).split()),
 
@@ -469,15 +717,15 @@ ADDITIONAL_LTL_TEMPLATES_STATE = [
     ("G_AND_PAIR", 2,
         lambda P: "globally ( {} and {} )".format(*P).split()),
 
-    # 8  a always  &  (b ⇒ not c)               globally a  and  globally (b implies not c)
+    # 8  a always  &  (b ->not c)               globally a  and  globally (b implies not c)
     ("G_A_AND_G_B_IMPL_NOT_C", 3,
         lambda P: "globally {} and globally ( {} implies not {} )".format(P[0], P[1], P[2]).split()),
 
-    # 9  (a → finally b) ⇒ globally finally c
+    # 9  (a → finally b) ->globally finally c
     ("G_IMPL_F_IMPL_GF", 3,
         lambda P: "globally ( {} implies finally {} ) implies globally finally {}".format(P[0], P[1], P[2]).split()),
 
-    # 10 finally‑often a ⇒ finally‑often b      globally finally a implies globally finally b
+    # 10 finally‑often a ->finally‑often b      globally finally a implies globally finally b
     ("GF_IMPL_GF", 2,
         lambda P: "globally finally {} implies globally finally {}".format(*P).split()),
 
@@ -517,11 +765,11 @@ ADDITIONAL_LTL_TEMPLATES_STATE = [
     ("G_NOT_AND_ALT", 2,
         lambda P: "globally not ( {} and {} )".format(*P).split()),
 
-    # 20 a & next b ⇒ next next c
+    # 20 a & next b ->next next c
     ("TWO_STEP_TRIGGER", 3,
         lambda P: "globally ( {} and next {} implies next next {} )".format(*P).split()),
 
-    # 21 a ⇒ next finally b
+    # 21 a ->next finally b
     ("NEXT_EVENTUAL", 2,
         lambda P: "globally ( {} implies next finally {} )".format(*P).split()),
 
@@ -543,7 +791,7 @@ ADDITIONAL_LTL_TEMPLATES_STATE = [
     ("G_ALWAYS_A", 1,
         lambda P: "globally {}".format(P[0]).split()),
 
-    # 25 a ⇒ (b now or next b)
+    # 25 a ->(b now or next b)
     ("A_IMPL_B_WITHIN_1", 2,
         lambda P: "globally ( {} implies ( {} or next {} ) )".format(P[0], P[1], P[1]).split()),
 
@@ -551,7 +799,7 @@ ADDITIONAL_LTL_TEMPLATES_STATE = [
     ("G_ONE_OF_ABC", 3,
         lambda P: "globally ( {} or {} or {} )".format(*P).split()),
 
-    # 27 a ⇒ finally b
+    # 27 a ->finally b
     ("A_IMPL_EVENTUAL_B", 2,
         lambda P: "globally ( {} implies finally {} )".format(*P).split()),
 
@@ -583,7 +831,7 @@ ADDITIONAL_LTL_TEMPLATES_STATE = [
     ("STEPWISE_EQUALITY", 2,
         lambda P: "globally ( {} double_implies next {} )".format(*P).split()),
 
-    # 35 b ⇒ next (c until a  or  globally c)
+    # 35 b ->next (c until a  or  globally c)
     ("RESPONSE_UNTIL_OR_ALWAYS", 3,
         lambda P: "{} implies next ( ( {} until {} ) or globally {} )".format(P[1], P[2], P[0], P[2]).split()),
 
@@ -593,7 +841,7 @@ ADDITIONAL_LTL_TEMPLATES_STATE = [
 ]
 
 
-# ----  Natural‑language templates ---------------------------------------
+# ----  Natural‑language realizations ---------------------------------------
 
 ADDITIONAL_SEMANTIC_TEMPLATES = {
     "G_IMPL_F":              [lambda s: f"Globally, if {s[0]} occurs then finally {s[1]} happens."],
@@ -687,23 +935,50 @@ def pick_sentence_template(key: str):
 
 
 
+# ---------------------------------------------------------------------------
+# Build one complete dataset entry                                           #
+# ---------------------------------------------------------------------------
 def build_entry_for_props(
     idx: int,
     props: Dict,            # prop_k  -> info
     actions_cfg: Dict,
+    preconditions: Dict = None,
 ) -> Dict:
+
     # ------------------------------------------------------------------ #
-    # 1)  pick a skeleton                                                 #
+    # 0) Enforce configurable preconditions                              #
     # ------------------------------------------------------------------ #
+    if preconditions is None:
+        preconditions = {}
+    for info in props.values():
+        verb = info["action_canon"]
+
+        if verb in preconditions and info.get("args_canon"):
+            pc = preconditions[verb]
+            arg_idx = pc.get("strip_from_arg", 0)
+
+            arg_canon = info["args_canon"][arg_idx]
+            for prefix in pc.get("strip_prefixes", []):
+                if arg_canon.startswith(prefix):
+                    arg_canon = arg_canon[len(prefix):]
+            for suffix in pc.get("strip_suffixes", []):
+                if arg_canon.endswith(suffix):
+                    arg_canon = arg_canon[:-len(suffix)]
+            info["args_canon"][arg_idx] = arg_canon
+
+            tokens = info["args_ref"][arg_idx].split()
+            bad_words = set(pc.get("strip_ref_words", []))
+            tokens = [t for t in tokens if t.lower() not in bad_words]
+            if not tokens:
+                tokens = [arg_canon.replace("_", " ")]
+            info["args_ref"][arg_idx] = " ".join(tokens)
+
     arity  = len(props)
     viable = [tpl for tpl in LTL_TEMPLATES_STATE if tpl[1] == arity] or \
              [tpl for tpl in LTL_TEMPLATES_STATE if tpl[1] <= arity]
     key, need, skeleton = random.choice(viable)
     labels_used = list(props.keys())[:need]          # preserve order
 
-    # ------------------------------------------------------------------ #
-    # 2)  LTL formula (grounded + masked)                                 #
-    # ------------------------------------------------------------------ #
     def _atom(info):
         return f'{info["action_canon"]}(' + ",".join(info["args_canon"]) + ")" \
                if info["args_canon"] else info["action_canon"]
@@ -711,51 +986,34 @@ def build_entry_for_props(
     g_ltl = skeleton([_atom(props[lbl]) for lbl in labels_used])
     m_ltl = skeleton(labels_used)
 
-    # ─── inside build_entry_for_props ───────────────────────────────────────────
     def _nl_segment(info):
         """
-        Build the natural‑language phrase for one proposition, **including**
-        articles (‘the’) and a preposition (‘at’ / ‘on’) where appropriate.
+        Build the natural-language phrase for one proposition using the
+        nl_template from the YAML config (or sensible defaults).
         """
         verb   = info["action_canon"]
         params = actions_cfg[verb]["params"]
         v_ref  = info["action_ref"]
 
-        # ------------------------------------------------------------------ #
-        # 0‑argument actions  (idle, get_help, go_home, …)
-        # ------------------------------------------------------------------ #
-        if not params:
-            return v_ref                               # “idle”
+        # Get template from config, or apply defaults based on arity
+        nl_template = actions_cfg[verb].get("nl_template")
+        if nl_template is None:
+            n = len(params)
+            if n == 0:
+                nl_template = "{verb}"
+            elif n == 1:
+                nl_template = "{verb} the {0}"
+            else:
+                nl_template = "{verb} the {0} to the {1}"
 
-        # ------------------------------------------------------------------ #
-        # 1‑argument actions  (item, person, threat, target, …)
-        # ------------------------------------------------------------------ #
-        if params == ["item"] \
-        or params == ["person"] \
-        or params == ["threat"] \
-        or params == ["target"]:                       # ← NEW
-            obj = info["args_ref"][0]
-            return f"{v_ref} the {obj}"                # “photograph the jaywalker”
+        # Handle special {prep} placeholder (preposition heuristic)
+        if "{prep}" in nl_template and info["args_ref"]:
+            last_ref = info["args_ref"][-1]
+            prep = "on" if any(k in last_ref for k in ["street", "avenue", "road"]) else "at"
+            nl_template = nl_template.replace("{prep}", prep)
 
-        # ------------------------------------------------------------------ #
-        # 2‑argument (item,location)   → “deliver the box to the shelf”
-        # ------------------------------------------------------------------ #
-        if params == ["item", "location"]:
-            obj, loc = info["args_ref"]
-            return f"{v_ref} the {obj} to the {loc}"
-
-        # ------------------------------------------------------------------ #
-        # 2‑argument (traffic_target,lane)  → “photograph the pedestrian on west 8th avenue”
-        # ------------------------------------------------------------------ #
-        if params == ["traffic_target", "lane"]:
-            tgt, lane = info["args_ref"]
-            prep      = "on" if any(k in lane for k in ["street", "avenue", "road"]) else "at"
-            return f"{v_ref} the {tgt} {prep} {lane}"
-
-        # ------------------------------------------------------------------ #
-        # Fallback for exotic signatures
-        # ------------------------------------------------------------------ #
-        return f"{v_ref} " + " ".join(info["args_ref"])
+        # Build format args: positional for {0}, {1}, ... and keyword for {verb}
+        return nl_template.format(*info["args_ref"], verb=v_ref)
 
     segs_ground = [_nl_segment(props[l]) for l in labels_used]
     tpl         = pick_sentence_template(key)
@@ -774,12 +1032,11 @@ def build_entry_for_props(
             info["action_ref"] = ger
     segs_ground = [_nl_segment(props[l]) for l in labels_used]   # refresh
 
-
     # ------------------------------------------------------------------ #
-    # 4)  Refresh segments *with* gerund fixes                            #
+    # 4)  Refresh segments with gerund fixes                            #
     # ------------------------------------------------------------------ #
     def _segment_tokens(lbl: str) -> List[str]:
-        """Lower‑cased, punctuation‑stripped tokens of the segment *post‑fix*."""
+        """Lower-cased, punctuation-stripped tokens of the segment *post-fix*."""
         seg_txt = _nl_segment(props[lbl])
         seg_txt = correct_sentence(seg_txt)          # applies gerund rule
         toks = word_tokenize(seg_txt.lower())
@@ -790,7 +1047,7 @@ def build_entry_for_props(
     # ------------------------------------------------------------------ #
     # 5)  Label tokens & build masked sentence                           #
     # ------------------------------------------------------------------ #
-    pid_map  = {lbl: i + 1 for i, lbl in enumerate(labels_used)}   # lbl → 1‑based id
+    pid_map  = {lbl: i + 1 for i, lbl in enumerate(labels_used)}   # lbl → 1-based id
     mapping  = {lbl: f"prop_{pid_map[lbl]}" for lbl in labels_used}
 
     ids    = [0] * len(g_tok)
@@ -816,11 +1073,14 @@ def build_entry_for_props(
             masked.append(g_tok[i])
             i += 1
 
-
-    good_trace, bad_trace = _make_traces(key, [_atom(props[lbl]) for lbl in labels_used])
+    good_trace, bad_trace = _make_traces(
+        key,
+        [_atom(props[lbl]) for lbl in labels_used],
+        ltl_tokens=g_ltl,
+    )
 
     # ------------------------------------------------------------------ #
-    # 6)  Finalise entry                                                 #
+    # 6)  Finalize entry                                                 #
     # ------------------------------------------------------------------ #
     prop_final  = {mapping[l]: props[l] for l in labels_used}
     masked_tl   = [mapping.get(t, t) for t in m_ltl]
@@ -833,86 +1093,47 @@ def build_entry_for_props(
         "grounded_sentence": masked,              # NL with prop_i
         "lifted_sentence_prop_ids": ids,          # 0 / 1 / 2 / …
         "prop_dict": prop_final,
-        "good_trace": good_trace,          # satisfiable example
-        "bad_trace":  bad_trace,           # minimal counter‑example
+        "good_trace": good_trace,                 # satisfiable example
+        "bad_trace":  bad_trace,                  # minimal counter-example
     }
+
 
 # ---------------------------------------------------------------------------
 # 6)  Build the whole dataset                                                #
 # ---------------------------------------------------------------------------
 
 def _sample_argument(kind: str,
-                     objects: Dict,
+                     param_pools: Dict,
                      locs: List[str]) -> Tuple[str, str]:
-    """Return (canonical, NL‑reference) for an argument of the given kind."""
-    if kind == "item":
-        key   = random.choice(list(objects.keys()))
-        canon = key.replace(" ", "_")
-        ref   = random.choice(objects[key]).replace("_", " ")
-
-    elif kind == "location":
+    """Return (canonical, NL-reference) for an argument of the given kind."""
+    if kind == "location":
         canon = random.choice(locs)
-        ref   = canon.replace("_", " ")
-
-    elif kind == "ego":
-        canon, ref = "ego", "yourself"
-
-    # --- target‑specific kinds -------------------------------------------
-    elif kind == "person":
-        mod1 = random.choice(["injured", "safe"])
-        canon = mod1+ "_" +random.choice(["victim", "rescuer", "hostile"])
-        ref   = canon.replace("_", " ")
-
-    elif kind == "threat":
-        mod1 = random.choice(["active", "inactive", "impending", "probable", "nearest"])
-        canon = mod1+ "_"+random.choice(["gas_leak", "unstable_beam", "fire_source", "debris", "flood"])
-        ref   = canon.replace("_", " ")
-
-    elif kind == "light":
-        pos   = random.choice(locs)          # north / south / …
-        canon = f"light_{pos}"
-        ref   = f"{pos} light".replace("_", " ")
-
-    elif kind == "lane":                           
-        dir = random.choice(["north", "south", "east", "west", "northwest", "northeast", "southwest", "southeast"])
-        num = random.choice(["1st", "2nd", "3rd", "4th", "5th", "6th", "7th", "8th", "9th", "10th"])
-        road = random.choice(["street", "avenue"])
-        canon = dir+"_"+num+"_"+road#random.choice(["lane_a", "lane_b"])
-        ref   = canon.replace("_", " ")
-
-    elif kind == "traffic_target":
-        canon = random.choice(["person", "pedestrian", "vehicle", "car", "motorcycle", "cyclist", "jaywalker", "collision"])
-        ref = canon
-
-    elif kind == "sr_target":                               
-        # choose randomly from the *existing* pools
-        if random.random() < 0.5:                         # 50 % person
-            mod1 = random.choice(["injured", "safe", "unsafe"])
-            canon = mod1+ "_"+random.choice(["person", "civilian", "victim", "rescuer"])
-            ref   = canon.replace("_", " ")
-
-        else:                                             # 50 % threat
-            canon = random.choice([
-                "gas_leak", "unstable_beam",
-                "fire_source", "debris", "flood"])
         ref = canon.replace("_", " ")
-    elif kind == "color":
-        canon = random.choice(["red", "yellow", "green"])
-        ref   = canon
+        return canon, ref
 
-    else:
-        raise ValueError(f"Unknown param kind '{kind}'")
+    if kind == "ego":
+        return "ego", "yourself"
 
+    pool = param_pools.get(kind)
+    if pool is None:
+        raise ValueError(
+            f"Unknown param kind '{kind}' -- add it to param_types in your scenario YAML"
+        )
+
+    key = random.choice(list(pool.keys()))
+    canon = key.replace(" ", "_")
+    ref = random.choice(pool[key]).replace("_", " ")
     return canon, ref
-# ---------------------------------------------------------------------------
-# 6)  Build the whole dataset  (only this function changed)                  #
-# ---------------------------------------------------------------------------
+
+
 def _entry_is_valid(entry: Dict) -> bool:
     """Return True iff the entry fulfils both dataset invariants."""
+
     n_props       = len(entry["prop_dict"])
     required_ids  = set(range(1, n_props + 1))
     if not required_ids.issubset(entry["lifted_sentence_prop_ids"]):
         return False
+
 
     required_toks = {f"prop_{i}" for i in required_ids}
     if not required_toks.issubset(set(entry["grounded_sentence"])):
@@ -921,28 +1142,27 @@ def _entry_is_valid(entry: Dict) -> bool:
     return True
 
 
-# ---------------------------------------------------------------------------
-# 6)  Build the whole dataset  (with validation & resampling)                #
-# ---------------------------------------------------------------------------
+
 
 def build_dataset_entries(
-    object_dict: Dict,
+    param_pools: Dict,
     actions_dict: Dict,
     locations: List[str],
     actions_cfg: Dict,
+    preconditions: Dict,
     num_entries: int,
     max_props: int = 3,
 ) -> List[Dict]:
     """
     Create *exactly* ``num_entries`` valid dataset entries.
 
-    An entry is thrown away and re‑sampled whenever
-      – it misses at least one prop‑id in lifted_sentence_prop_ids, **or**
-      – its grounded_sentence does not mention every prop_k token.
+    An entry is thrown away and re-sampled whenever
+      - it misses at least one prop-id in lifted_sentence_prop_ids, **or**
+      - its grounded_sentence does not mention every prop_k token.
     """
     dataset, label_pool = [], [f"prop_{i+1}" for i in range(max_props)]
 
-    # keep generating until we have enough *valid* examples
+    # keep generating until we have enough valid examples
     while len(dataset) < num_entries:
 
         # ------------- (a)  sample propositions ---------------------------
@@ -955,7 +1175,7 @@ def build_dataset_entries(
                 verb = random.choice(list(actions_dict.keys()))
                 a_canon, a_ref = [], []
                 for kind in actions_cfg[verb]["params"]:
-                    c, r = _sample_argument(kind, object_dict, locations)
+                    c, r = _sample_argument(kind, param_pools, locations)
                     a_canon.append(c);  a_ref.append(r)
 
                 atom = f"{verb}(" + ",".join(a_canon) + ")" if a_canon else verb
@@ -973,37 +1193,35 @@ def build_dataset_entries(
 
         # ------------- (b)  build entry & validate ------------------------
         tmp_idx = len(dataset)                          # provisional id
-        entry   = build_entry_for_props(tmp_idx, props, actions_cfg)
+        entry   = build_entry_for_props(tmp_idx, props, actions_cfg, preconditions)
 
         if _entry_is_valid(entry):
             dataset.append(entry)                       # keep it
-        # else: drop silently and try again
 
-    # make sure the ids are sequential 0…N‑1 (they are, but keep it explicit)
+
+    # make sure the ids are sequential 0…N-1
     for new_id, entry in enumerate(dataset):
         entry["id"] = new_id
 
     return dataset
 
 
-# ---------------------------------------------------------------------------#
-# 7)  Main                                                                   #
-# ---------------------------------------------------------------------------#
 def main():
-    p = argparse.ArgumentParser(description="Scenario‑aware NL ↔ LTL generator")
-    p.add_argument("-s", "--scenario", default="warehouse")
+    p = argparse.ArgumentParser(description="Scenario‑aware NL <-> LTL generator")
+    p.add_argument("-s", "--scenario", default="kitchen_assistant")
     p.add_argument("-n", "--num_entries", type=int, default=10000)
     p.add_argument(
         "-o",
         "--output",
-        default="new_generated_datasets/LTL/warehouse.jsonl",
+        default="kitchen_assistant.jsonl",
         help="Output JSONL file",
     )
     args = p.parse_args()
 
-    cfg, obj_dict, act_dict, locs, act_cfg = load_scenario(args.scenario)
+    cfg, param_pools, act_dict, locs, act_cfg = load_scenario(args.scenario)
     entries = build_dataset_entries(
-        obj_dict, act_dict, locs, act_cfg, num_entries=args.num_entries
+        param_pools, act_dict, locs, act_cfg,
+        cfg.get("preconditions", {}), num_entries=args.num_entries
     )
 
     out = Path(args.output)

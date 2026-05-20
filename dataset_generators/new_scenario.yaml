@@ -1,0 +1,95 @@
+# Example: adding a new scenario to VLTL-Bench
+#
+# To create your own scenario you need:
+#   1. A scenario block in a YAML file (this file)
+#   2. An action synonyms text file  (canonical_verb: syn1, syn2, ...)
+#   3. A synonym text file for each custom param type (canonical: syn1, syn2, ...)
+#
+# No Python code changes are required.
+
+kitchen_assistant:
+  # Path to action synonym file (relative to this YAML file)
+  action_synonyms: synonyms/kitchen_assistant_actions.txt
+
+  locations: [prep_area, stove, pantry, refrigerator, dining_table]
+
+  # Each non-built-in param kind used in actions must have an entry here.
+  # Built-in kinds (no entry needed): item, location, ego
+  param_types:
+    ingredient:
+      file: ingredient_names.txt
+    appliance:
+      file: synonyms/appliance_pool.txt
+    dish:
+      file: dish_names.txt
+    person:
+      file: synonyms/kitchen_person_pool.txt
+    temperature:
+      file: synonyms/temperature_pool.txt
+
+  actions:
+    get_help:
+      role:    ego
+      params:  []
+
+    wash_gripper:
+      role:    ego
+      params:  []
+
+    retrieve:
+      role:    ego
+      params:  [ingredient, location]
+      nl_template: "{verb} the {0} from the {1}"
+
+    chop:
+      role:    ego
+      params:  [ingredient]
+
+    cook:
+      role:    ego
+      params:  [ingredient, appliance]
+      nl_template: "{verb} the {0} on the {1}"
+
+    preheat:
+      role:    ego
+      params:  [appliance, temperature]
+      nl_template: "{verb} the {0} to {1}"
+
+    turn_off:
+      role:    ego
+      params:  [appliance]
+
+    turn_on:
+      role:    ego
+      params:  [appliance]
+
+    serve:
+      role:    ego
+      params:  [dish, person]
+      nl_template: "{verb} the {0} to the {1}"
+
+  # Optional: arg sanitization rules applied before NL generation
+  preconditions:
+    cook:
+      strip_from_arg: 0
+      strip_prefixes: ["cooked_", "chopped_"]
+      strip_suffixes: ["_cooked", "_chopped"]
+      strip_ref_words: ["cooked", "chopped"]
+    chop:
+      strip_from_arg: 0
+      strip_prefixes: ["cooked_", "chopped_"]
+      strip_suffixes: ["_cooked", "_chopped"]
+      strip_ref_words: ["cooked", "chopped"]
+
+  targets:
+    ingredient:
+      properties: [fresh, chopped, cooked]
+
+    appliance:
+      properties: [on, temperature]
+
+    dish:
+      properties: [ready]
+
+    person:
+      properties: [hungry, waiting]

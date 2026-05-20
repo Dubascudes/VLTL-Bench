@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Archives / large binaries
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+
+# Paper PDFs (kept out of source repo)
+*.pdf
+
+# Rebuttal-only working docs
+VLTL-Bench.md
+vltl-todo.md
+
+# HPC / cluster run artifacts
+hipergator/
+hipergator.zip
+
+# Batch experiment artifacts (regenerable)
+batch_inputs/
+batch_results/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo

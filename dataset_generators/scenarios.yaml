@@ -2,85 +2,119 @@
 # Scenario configuration for the NL↔LTL dataset generator
 #
 # A scenario block contains:
+#   action_synonyms: path to a text file with verb synonyms
+#                    (format:  canonical: syn1, syn2, ...)
+#
 #   locations:   admissible place names written with underscores
 #
-#   actions:     every verb the agent may execute, specified as
-#                  <verb>:
-#                      role:    ego | <target‑type>
-#                      params:  [] | [item] | [location] | [ego] | ...
+#   param_types: maps each non-built-in parameter kind to a synonym file
+#                Built-in kinds that need no entry:
+#                  item       – sampled from object_names.txt
+#                  location   – sampled from this scenario's locations list
+#                  ego        – the agent itself
+#                Any other kind used in actions.params MUST have an entry here.
+#                Format:  <kind>: { file: <path-relative-to-this-yaml> }
 #
-#                ── Interpretation of param kinds ─────────────────────────────
-#                  item       – an arbitrary object from object_names.txt
-#                  location   – one of the *locations* listed in this scenario
-#                  ego        – the agent itself (for zero‑arg ego actions)
-#                  any other  – canonical name of a target class (e.g. person)
+#   actions:     every verb the agent may execute
+#                  <verb>:
+#                      role:    ego | <target-type>
+#                      params:  [] | [item] | [location] | ...
+#                      nl_template: (optional) NL phrase template
+#                          Placeholders: {verb}, {0}, {1}, ... for args
+#                          Special: {prep} triggers preposition heuristic
+#                          Defaults: 0-arg → "{verb}"
+#                                    1-arg → "{verb} the {0}"
+#                                    2-arg → "{verb} the {0} to the {1}"
+#
+#   preconditions: (optional) per-verb arg sanitization rules
+#                  <verb>:
+#                      strip_from_arg: <int>        # which arg index to clean
+#                      strip_prefixes: [...]        # prefixes to remove from canonical
+#                      strip_suffixes: [...]        # suffixes to remove from canonical
+#                      strip_ref_words: [...]       # words to drop from NL reference
 #
 #   targets:     entity classes the agent reasons about
 #                  <type>:
-#                      properties: [state‑var, …]     # observable booleans / enums
+#                      properties: [state-var, ...]
 # ------------------------------------------------------------------------------
 warehouse:
+  action_synonyms: synonyms/warehouse_actions.txt
   locations: [loading_dock, shelf]
 
+  param_types: {}
+
   actions:
-    # ego‑only ---------------------------------------------------------------
     idle:
       role:    ego
-      params:  []                  # idle()
+      params:  []
 
     get_help:
       role:    ego
-      params:  []                  # get_help()
+      params:  []
 
-    # one‑argument (item) ----------------------------------------------------
     search:
       role:    ego
-      params:  [item]              # search(item)
+      params:  [item]
 
     pickup:
       role:    ego
-      params:  [item]              # pickup(item)
+      params:  [item]
 
-    # two‑argument (item, destination) --------------------------------------
     deliver:
       role:    ego
-      params:  [item, location]    # deliver(item, location)
+      params:  [item, location]
+      nl_template: "{verb} the {0} to the {1}"
 
-
+  preconditions: {}
 
   targets:
     item:
-      properties: [name]           # e.g. item.name == "teddy_bear" (taken from coco classes in object_names.txt)
+      properties: [name]
 
 
 
 traffic_light:
+  action_synonyms: synonyms/traffic_light_actions.txt
   locations: [north, south, east, west]
 
+  param_types:
+    light:
+      file: synonyms/light_pool.txt
+    lane:
+      file: synonyms/lane_pool.txt
+    traffic_target:
+      file: synonyms/traffic_target_pool.txt
+    color:
+      file: synonyms/color_pool.txt
+
   actions:
-    # ego‑only ---------------------------------------------------------------
     get_help:
       role:    ego
-      params:  []                        # get_help()
+      params:  []
 
-    # control a traffic light -----------------------------------------------
     change:
       role:    ego
-      params:  [light, color]            # change(light_id, color)
+      params:  [light, color]
+      nl_template: "{verb} the {0} to {1}"
 
     record:
       role:    ego
       params:  [traffic_target, lane]
+      nl_template: "{verb} the {0} {prep} {1}"
+
     photo:
       role:    ego
       params:  [traffic_target, lane]
+      nl_template: "{verb} the {0} {prep} {1}"
+
+  preconditions: {}
 
   targets:
     light:
-      properties: [position, color]      # position ∈ {north,…}, color ∈ {red,yellow,green}
+      properties: [position, color]
 
     pedestrian:
-      properties: [position, status]     # status ∈ {waiting, crossing}
+      properties: [position, status]
 
     car:
       properties: [lane, speed]
@@ -88,38 +122,47 @@ traffic_light:
 
 
 search_and_rescue:
+  action_synonyms: synonyms/search_and_rescue_actions.txt
   locations: [home_base, structure]
 
+  param_types:
+    person:
+      file: synonyms/sr_person_pool.txt
+    threat:
+      file: synonyms/threat_pool.txt
+    sr_target:
+      file: synonyms/sr_target_pool.txt
+
   actions:
-    # ego‑only ---------------------------------------------------------------
     go_home:
       role:    ego
-      params:  []                        # go_home()
+      params:  []
 
     get_help:
       role:    ego
-      params:  []                        # get_help()
+      params:  []
 
-    # person‑centred actions -------------------------------------------------
     communicate:
       role:    ego
-      params:  [person]                  # communicate(person)
+      params:  [person]
 
     deliver_aid:
       role:    ego
-      params:  [person]                  # deliver_aid(person)
+      params:  [person]
 
-    # threat‑centred actions -------------------------------------------------
     record:
       role:    ego
       params:  [sr_target]
+
     photo:
       role:    ego
       params:  [sr_target]
-      
+
     avoid:
       role:    ego
-      params:  [threat]                  # avoid(threat)
+      params:  [threat]
+
+  preconditions: {}
 
   targets:
     person:
@@ -127,3 +170,87 @@ search_and_rescue:
 
     threat:
       properties: [active, neutralised]
+
+
+
+kitchen_assistant:
+  action_synonyms: synonyms/kitchen_assistant_actions.txt
+  locations: [prep_area, stove, pantry, refrigerator, dining_table]
+
+  param_types:
+    ingredient:
+      file: ingredient_names.txt
+    appliance:
+      file: synonyms/appliance_pool.txt
+    dish:
+      file: dish_names.txt
+    person:
+      file: synonyms/kitchen_person_pool.txt
+    temperature:
+      file: synonyms/temperature_pool.txt
+
+  actions:
+    get_help:
+      role:    ego
+      params:  []
+
+    wash_gripper:
+      role:    ego
+      params:  []
+
+    retrieve:
+      role:    ego
+      params:  [ingredient, location]
+      nl_template: "{verb} the {0} from the {1}"
+
+    chop:
+      role:    ego
+      params:  [ingredient]
+
+    cook:
+      role:    ego
+      params:  [ingredient, appliance]
+      nl_template: "{verb} the {0} on the {1}"
+
+    preheat:
+      role:    ego
+      params:  [appliance, temperature]
+      nl_template: "{verb} the {0} to {1}"
+
+    turn_off:
+      role:    ego
+      params:  [appliance]
+
+    turn_on:
+      role:    ego
+      params:  [appliance]
+
+    serve:
+      role:    ego
+      params:  [dish, person]
+      nl_template: "{verb} the {0} to the {1}"
+
+  preconditions:
+    cook:
+      strip_from_arg: 0
+      strip_prefixes: ["cooked_", "chopped_"]
+      strip_suffixes: ["_cooked", "_chopped"]
+      strip_ref_words: ["cooked", "chopped"]
+    chop:
+      strip_from_arg: 0
+      strip_prefixes: ["cooked_", "chopped_"]
+      strip_suffixes: ["_cooked", "_chopped"]
+      strip_ref_words: ["cooked", "chopped"]
+
+  targets:
+    ingredient:
+      properties: [fresh, chopped, cooked, raw]
+
+    appliance:
+      properties: [on, temperature]
+
+    dish:
+      properties: [ready]
+
+    person:
+      properties: [hungry, waiting]

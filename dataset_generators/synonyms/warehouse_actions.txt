@@ -1,0 +1,5 @@
+search: locate, find, look for, search for
+pickup: pick up, grab, retrieve, collect
+deliver: deliver, drop off, hand over, transport
+idle: idle, wait, remain still, stand by
+get_help: call for help, request assistance, get help

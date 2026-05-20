@@ -1,2 +1,7 @@
 pandas
 tqdm
+pyyaml
+openai
+anthropic
+pyModelChecking
+# spot (install via conda: conda install -c conda-forge spot)

@@ -1,0 +1,9 @@
+get_help: call for help, request assistance, get help
+wash_gripper: wash your hands, clean your hands
+retrieve: retrieve, fetch, grab, pick up
+chop: chop, dice, cut up, slice, prep
+cook: cook, prepare, heat up
+preheat: preheat, warm up, heat up
+turn_off: turn off, switch off, shut down
+turn_on: turn on, switch on, power on
+serve: serve, bring out, plate and serve

@@ -1,0 +1,7 @@
+go_home: return to base, go home, return home, go back to base
+get_help: call for help, request assistance, get help
+communicate: talk to, communicate with, establish communication with
+deliver_aid: give aid to, deliver aid to, provide assistance to
+record: record, begin recording, take a video of
+photo: photograph, take a picture of, take a photo of
+avoid: avoid, stay away from, do not go near

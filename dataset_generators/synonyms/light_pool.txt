@@ -1,0 +1,4 @@
+light_north: north light
+light_south: south light
+light_east: east light
+light_west: west light

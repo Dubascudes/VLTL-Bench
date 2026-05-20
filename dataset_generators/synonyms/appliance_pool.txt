@@ -1,0 +1,4 @@
+stove: stove
+oven: oven
+hotplate: hotplate
+fryer: fryer

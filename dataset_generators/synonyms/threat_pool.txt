@@ -1,0 +1,25 @@
+active_gas_leak: active gas leak
+inactive_gas_leak: inactive gas leak
+impending_gas_leak: impending gas leak
+probable_gas_leak: probable gas leak
+nearest_gas_leak: nearest gas leak
+active_unstable_beam: active unstable beam
+inactive_unstable_beam: inactive unstable beam
+impending_unstable_beam: impending unstable beam
+probable_unstable_beam: probable unstable beam
+nearest_unstable_beam: nearest unstable beam
+active_fire_source: active fire source
+inactive_fire_source: inactive fire source
+impending_fire_source: impending fire source
+probable_fire_source: probable fire source
+nearest_fire_source: nearest fire source
+active_debris: active debris
+inactive_debris: inactive debris
+impending_debris: impending debris
+probable_debris: probable debris
+nearest_debris: nearest debris
+active_flood: active flood
+inactive_flood: inactive flood
+impending_flood: impending flood
+probable_flood: probable flood
+nearest_flood: nearest flood

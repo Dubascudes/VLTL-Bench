@@ -1,0 +1,17 @@
+injured_person: injured person
+safe_person: safe person
+unsafe_person: unsafe person
+injured_civilian: injured civilian
+safe_civilian: safe civilian
+unsafe_civilian: unsafe civilian
+injured_victim: injured victim
+safe_victim: safe victim
+unsafe_victim: unsafe victim
+injured_rescuer: injured rescuer
+safe_rescuer: safe rescuer
+unsafe_rescuer: unsafe rescuer
+gas_leak: gas leak
+unstable_beam: unstable beam
+fire_source: fire source
+debris: debris
+flood: flood

@@ -1,0 +1,4 @@
+get_help: call for help, request assistance, get help
+change: change, switch, set, update
+record: record, begin recording, take a video of
+photo: photograph, take a picture of, take a photo of

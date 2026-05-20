@@ -1,0 +1,8 @@
+person: person
+pedestrian: pedestrian
+vehicle: vehicle
+car: car
+motorcycle: motorcycle
+cyclist: cyclist
+jaywalker: jaywalker
+collision: collision

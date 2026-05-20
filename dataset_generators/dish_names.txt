@@ -1,0 +1,10 @@
+salad: mixed salad, veggie salad, tossed greens, house salad
+soup: broth bowl, hot soup, stew, liquid dish
+sandwich: grilled sandwich, cold sandwich, sub, hoagie, cheesesteak
+omelette: egg omelet, cheese omelette, folded eggs, breakfast omelet
+stir_fry: veggie stir fry, chicken stir fry, mixed stir fry, beef stir fry
+pasta_dish: spaghetti dish, pasta bowl, noodle dish, macaroni and chees
+rice_bowl: steamed rice bowl, mixed rice, rice plate, grain bowl
+burger: beef burger, veggie burger, cheeseburger, burger
+curry: spiced curry, vegetable curry, chicken curry, curry dish, goat curry
+taco: soft taco, hard taco, beef taco, chicken taco, street taco
